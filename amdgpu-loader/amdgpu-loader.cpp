@@ -12,7 +12,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/BinaryFormat/Magic.h"
-#include "llvm/Frontend/Offloading/Utility.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -20,6 +19,8 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/WithColor.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Frontend/Offloading/Utility.h"
 
 #include <atomic>
 #include <cerrno>
@@ -35,11 +36,11 @@
 #include "hsa/hsa.h"
 #include "hsa/hsa_ext_amd.h"
 
-#include <shared/rpc.h>
-#include <shared/rpc_opcodes.h>
-#include <shared/rpc_server.h>
+#include "shared/rpc.h"
+#include "shared/rpc_opcodes.h"
+#include "shared/rpc_server.h"
 
-#include <SDL2/SDL.h>
+#include "SDL2/SDL.h"
 
 #include "doomgeneric.h"
 #include "doomkeys.h"
@@ -48,8 +49,6 @@ using namespace llvm;
 
 static cl::OptionCategory loader_category("loader options");
 
-static cl::opt<bool> help("h", cl::desc("Alias for -help"), cl::Hidden,
-                          cl::cat(loader_category));
 
 static cl::opt<unsigned>
     threads_x("threads-x", cl::desc("Number of threads in the 'x' dimension"),
@@ -460,16 +459,38 @@ static uint32_t sdl_get_input() {
 }
 
 // Function pointer the RPC implementation will call.
+//
+static void dump_ppm(const char *path, const uint32_t *px) {
+  FILE *f = fopen(path, "wb");
+  if (!f)
+    return;
+  fprintf(f, "P6\n%d %d\n255\n", DOOMGENERIC_RESX, DOOMGENERIC_RESY);
+  for (int i = 0; i < DOOMGENERIC_RESX * DOOMGENERIC_RESY; ++i) {
+    uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8),
+                      (uint8_t)px[i]};
+    fwrite(rgb, 1, 3, f);
+  }
+  fclose(f);
+}
 static void sdl_draw(void *buffer_ptr, hsa_agent_t host_agent,
                      hsa_agent_t dev_agent) {
+  static int frames = 0;
+  if (frames++ == 0 || frames % 10 == 0)
+    fprintf(stderr, "frame %d\n", frames);
+
   // Copy the framebuffer locally, much faster than relying on page migration.
   if (hsa_status_t err =
           hsa_memcpy(screen_buffer, host_agent, buffer_ptr, dev_agent,
                      DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(uint32_t)))
     handle_error(err);
-
+  if (frames == 50 || frames == 200 || frames == 500) {
+    char name[64];
+    snprintf(name, sizeof(name), "frame%d.ppm", frames);
+    dump_ppm(name, static_cast<const uint32_t *>(screen_buffer));
+  }
   SDL_UpdateTexture(texture, nullptr, screen_buffer,
                     DOOMGENERIC_RESX * sizeof(uint32_t));
+  
 
   SDL_RenderClear(renderer);
   SDL_RenderCopy(renderer, texture, nullptr, nullptr);
@@ -528,14 +549,14 @@ static uint32_t handle_server(rpc::Server &server, uint32_t index,
   }
   default:
     // Handle all of the `libc` specific opcodes.
-    status = __llvm_libc::shared::handle_libc_opcodes(*port, num_lanes);
+    status = rpc::handle_libc_opcodes(*port, num_lanes);
     break;
   }
 
   if (status != rpc::RPC_SUCCESS)
     handle_error("Error handling RPC server");
 
-  port->close();
+  //port->close();
 
   return index;
 }
@@ -965,10 +986,7 @@ int main(int argc, const char **argv, const char **envp) {
       "A utility used to launch unit tests built for a GPU target. This is\n"
       "intended to provide an intrface simular to cross-compiling emulators\n");
 
-  if (help) {
-    cl::PrintHelpMessage();
-    return EXIT_SUCCESS;
-  }
+
 
   ErrorOr<std::unique_ptr<MemoryBuffer>> image_or_err =
       MemoryBuffer::getFileOrSTDIN(file);
